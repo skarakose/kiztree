@@ -43,8 +43,12 @@ private slots:
     void onSearchTextChanged(const QString &text);
     void onTabChanged(int index);
     void onTreeSelectionChanged();
+    void showTreeContextMenu(const QPoint &pos);
+    void showFileContextMenu(const QPoint &pos);
 
 private:
+    QString getSelectedItemPath(const QModelIndex& index, bool isTreeView);
+    void showContextMenu(const QModelIndex &index, const QPoint &globalPos, bool isTreeView);
     void buildFileList();
     void updateDriveInfoPanel();
     void updateStatusBar();

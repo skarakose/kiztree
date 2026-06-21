@@ -14,6 +14,15 @@
 #include <chrono>
 #include <numeric>
 #include <algorithm>
+#include <QMenu>
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QFileInfo>
+#include <QProcess>
+#include <QMimeData>
+#include <KFileItemActions>
+#include <KFileItemListProperties>
+#include <KFileItem>
 
 #include "MainWindow.h"
 #include "FileModel.h"
@@ -138,6 +147,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_manager(std::ma
     treeView->setAnimated(true);
     treeView->setUniformRowHeights(true); // Performance optimization
     treeView->setItemDelegateForColumn(TreeModel::ColPercent, new PercentBarDelegate(this));
+    treeView->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(treeView, &QTreeView::customContextMenuRequested, this, &MainWindow::showTreeContextMenu);
 
     // Set reasonable column widths
     treeView->header()->setStretchLastSection(true);
@@ -176,6 +187,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_manager(std::ma
     fileTableView->setWordWrap(false);
     fileTableView->setSortingEnabled(true);
     fileTableView->setItemDelegateForColumn(FileModel::ColPercent, new PercentBarDelegate(this));
+    fileTableView->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(fileTableView, &QTableView::customContextMenuRequested, this, &MainWindow::showFileContextMenu);
 
     // Column widths
     fileTableView->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
@@ -237,12 +250,15 @@ void MainWindow::populatePartitions() {
             || volume->fsType().contains("ext4", Qt::CaseInsensitive)) {
             auto *access = device.as<Solid::StorageAccess>();
             QString mp = access ? access->filePath() : "";
+            if (mp.isEmpty()) {
+                continue;
+            }
 
             PartitionInfo info = {
                 volume->fsType(),
                 device.product(),
                 block->device(),
-                mp.isEmpty() ? "Not Mounted" : mp
+                mp
             };
             m_availablePartitions.push_back(info);
         }
@@ -504,4 +520,155 @@ void MainWindow::onTreeSelectionChanged() {
         .arg(GuiUtils::formatSize(node.totalSize))
         .arg(node.fileCount)
         .arg(node.subdirCount));
+}
+
+void MainWindow::showTreeContextMenu(const QPoint &pos) {
+    showContextMenu(treeView->indexAt(pos), treeView->viewport()->mapToGlobal(pos), true);
+}
+
+void MainWindow::showFileContextMenu(const QPoint &pos) {
+    showContextMenu(fileTableView->indexAt(pos), fileTableView->viewport()->mapToGlobal(pos), false);
+}
+
+void MainWindow::showContextMenu(const QModelIndex &index, const QPoint &globalPos, bool isTreeView) {
+    if (!index.isValid()) return;
+
+    QModelIndexList selectedIndexes = isTreeView ? treeView->selectionModel()->selectedRows() : fileTableView->selectionModel()->selectedRows();
+    if (selectedIndexes.isEmpty()) {
+        selectedIndexes.append(index);
+    }
+
+    KFileItemList items;
+    QString firstPath;
+    for (const QModelIndex &idx : selectedIndexes) {
+        QString fullPath = getSelectedItemPath(idx, isTreeView);
+        if (!fullPath.isEmpty()) {
+            if (firstPath.isEmpty()) {
+                firstPath = fullPath;
+            }
+            KFileItem fileItem(QUrl::fromLocalFile(fullPath));
+            fileItem.determineMimeType();
+            items.append(fileItem);
+        }
+    }
+
+    if (items.isEmpty()) return;
+
+    QMenu menu(this);
+    KFileItemActions menuActions;
+
+    bool isMounted = !m_mountPath.isEmpty();
+    if (isMounted) {
+        menuActions.setItemListProperties(KFileItemListProperties(items));
+        menuActions.insertOpenWithActionsTo(nullptr, &menu, QStringList());
+    }
+
+    QAction *actOpen = new QAction(QIcon::fromTheme("document-open"), "Open", this);
+    actOpen->setShortcut(QKeySequence(Qt::Key_Return));
+    
+    QAction *actOpenFolder = new QAction(QIcon::fromTheme("folder-open"), "Open File Location", this);
+    actOpenFolder->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return));
+
+    QAction *actOpenTerminal = new QAction(QIcon::fromTheme("utilities-terminal"), "Open Terminal Here", this);
+    actOpenTerminal->setShortcut(QKeySequence(Qt::ALT | Qt::SHIFT | Qt::Key_F4));
+
+    menu.addAction(actOpen);
+    menu.addAction(actOpenFolder);
+    menu.addAction(actOpenTerminal);
+
+    menu.addSeparator();
+
+    QAction *actCopyFile = new QAction(QIcon::fromTheme("edit-copy"), "Copy File", this);
+    actCopyFile->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_C));
+
+    QAction *actCopyFileName = new QAction(QIcon::fromTheme("edit-copy"), "Copy File Name", this);
+    actCopyFileName->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
+
+    QAction *actCopyFullPath = new QAction(QIcon::fromTheme("link"), "Copy Full Path", this);
+    actCopyFullPath->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
+
+    menu.addAction(actCopyFile);
+    menu.addAction(actCopyFileName);
+    menu.addAction(actCopyFullPath);
+
+    menu.addSeparator();
+
+    if (isMounted) {
+        menuActions.addActionsTo(&menu);
+    } else {
+        menu.addAction("Metadata/Actions unavailable (Unmounted)")->setEnabled(false);
+    }
+
+    QAction *selected = menu.exec(globalPos);
+    if (!selected) return;
+
+    QFileInfo fi(firstPath);
+    QString dirPath = fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath();
+
+    if (selected == actOpen) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(firstPath));
+    } else if (selected == actOpenFolder) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath));
+    } else if (selected == actOpenTerminal) {
+        if (!QProcess::startDetached("konsole", {}, dirPath)) {
+            if (!QProcess::startDetached("gnome-terminal", {"--working-directory=" + dirPath})) {
+                if (!QProcess::startDetached("xdg-terminal", {}, dirPath)) {
+                    QProcess::startDetached("xterm", {}, dirPath);
+                }
+            }
+        }
+    } else if (selected == actCopyFile) {
+        QList<QUrl> urls;
+        for (const auto& item : items) {
+            urls.append(item.url());
+        }
+        auto *mimeData = new QMimeData();
+        mimeData->setUrls(urls);
+        QGuiApplication::clipboard()->setMimeData(mimeData);
+    } else if (selected == actCopyFileName) {
+        QStringList fileNames;
+        for (const auto& item : items) {
+            fileNames.append(item.name());
+        }
+        QGuiApplication::clipboard()->setText(fileNames.join('\n'));
+    } else if (selected == actCopyFullPath) {
+        QStringList fullPaths;
+        for (const auto& item : items) {
+            fullPaths.append(item.localPath());
+        }
+        QGuiApplication::clipboard()->setText(fullPaths.join('\n'));
+    }
+}
+
+QString MainWindow::getSelectedItemPath(const QModelIndex& index, bool isTreeView) {
+    if (!index.isValid() || db.records.empty()) return {};
+
+    QString relativePath;
+    QString fileName;
+
+    if (isTreeView) {
+        uint32_t nodeIdx = treeModel->getNodeIndex(index);
+        if (nodeIdx == 0xFFFFFFFF) return {};
+
+        if (nodeIdx & 0x80000000) {
+            uint32_t fileRecordIdx = nodeIdx & 0x7FFFFFFF;
+            if (fileRecordIdx >= db.records.size()) return {};
+            const auto& rec = db.records[fileRecordIdx];
+            fileName = QString::fromUtf8(&db.stringPool[rec.nameOffset], rec.nameLen);
+            relativePath = QString::fromStdString(db.getFullPath(rec.parentRecordIdx));
+        } else {
+            if (nodeIdx >= treeDb.nodes.size()) return {};
+            const auto& node = treeDb.nodes[nodeIdx];
+            relativePath = QString::fromStdString(db.getFullPath(node.recordIdx));
+            return QDir::cleanPath(m_mountPath + "/" + relativePath);
+        }
+    } else {
+        uint32_t recordIdx = fileModel->getRecordIndex(index.row());
+        if (recordIdx >= db.records.size()) return {};
+        const auto& rec = db.records[recordIdx];
+        fileName = QString::fromUtf8(&db.stringPool[rec.nameOffset], rec.nameLen);
+        relativePath = QString::fromStdString(db.getFullPath(rec.parentRecordIdx));
+    }
+
+    return QDir::cleanPath(m_mountPath + "/" + relativePath + "/" + fileName);
 }
