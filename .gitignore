@@ -1,0 +1,34 @@
+# CMake build directories
+/build/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/Makefile
+
+# Compiled binaries
+/kiztree
+/kiztree-scanner-helper
+
+# Arch Linux package build files
+/pkg/
+/src/
+/*.pkg.tar.zst
+/*.pkg.tar.xz
+/kiztree-*.tar.gz
+
+# Qt Creator/KDevelop/IDE files
+CMakeLists.txt.user*
+/.idea/
+/.vscode/
+/.kateconfig
+/Session.vim
+/.project
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db

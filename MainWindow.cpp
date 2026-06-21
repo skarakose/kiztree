@@ -1,0 +1,507 @@
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QStatusBar>
+#include <QDesktopServices>
+#include <QDir>
+#include <QMessageBox>
+#include <QTimer>
+#include <QStorageInfo>
+#include <QLocale>
+#include <QFont>
+#include <QFrame>
+#include <QSplitter>
+#include <chrono>
+#include <numeric>
+#include <algorithm>
+
+#include "MainWindow.h"
+#include "FileModel.h"
+#include "TreeModel.h"
+#include "PercentBarDelegate.h"
+#include "ScannerManager.h"
+#include "GuiUtils.h"
+
+#include <Solid/Device>
+#include <Solid/StorageAccess>
+#include <Solid/StorageVolume>
+#include <Solid/Block>
+
+MainWindow::~MainWindow() = default;
+
+MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_manager(std::make_unique<ScannerManager>(this)) {
+    setWindowTitle("KizTree");
+
+    auto *centralWidget = new QWidget(this);
+    auto *mainLayout = new QVBoxLayout(centralWidget);
+    mainLayout->setSpacing(0);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
+
+    // ========================================
+    // TOP BAR: Drive selector + Info panel
+    // ========================================
+    auto *topBar = new QFrame(centralWidget);
+    topBar->setFrameShape(QFrame::StyledPanel);
+    topBar->setStyleSheet(
+        "QFrame { background-color: palette(window); border-bottom: 1px solid palette(mid); padding: 4px; }"
+    );
+    auto *topBarLayout = new QHBoxLayout(topBar);
+    topBarLayout->setContentsMargins(8, 6, 8, 6);
+    topBarLayout->setSpacing(12);
+
+    // Left side: Drive selector + Scan button
+    auto *selectLayout = new QVBoxLayout();
+    selectLayout->setSpacing(4);
+
+    auto *selectRow = new QHBoxLayout();
+    auto *selectLabel = new QLabel("Select:", topBar);
+    selectRow->addWidget(selectLabel);
+
+    driveSelector = new QComboBox(topBar);
+    driveSelector->setMinimumWidth(450);
+    driveSelector->setPlaceholderText("No drive selected");
+    selectRow->addWidget(driveSelector);
+
+    scanBtn = new QPushButton("Scan", topBar);
+    scanBtn->setIcon(QIcon::fromTheme("media-playback-start"));
+    scanBtn->setEnabled(false);
+    connect(scanBtn, &QPushButton::clicked, this, &MainWindow::onScanButtonClicked);
+    selectRow->addWidget(scanBtn);
+
+    selectLayout->addLayout(selectRow);
+
+    // Scan progress / time
+    scanProgressBar = new QProgressBar(topBar);
+    scanProgressBar->setTextVisible(true);
+    scanProgressBar->setRange(0, 100);
+    scanProgressBar->setValue(0);
+    scanProgressBar->setFixedHeight(18);
+    scanProgressBar->setStyleSheet(
+        "QProgressBar { border: 1px solid palette(mid); border-radius: 2px; text-align: center; background: palette(base); }"
+        "QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #4CAF50, stop:1 #388E3C); }"
+    );
+    selectLayout->addWidget(scanProgressBar);
+
+    scanTimeLabel = new QLabel("", topBar);
+    scanTimeLabel->setStyleSheet("color: palette(text); font-size: 11px;");
+    selectLayout->addWidget(scanTimeLabel);
+
+    topBarLayout->addLayout(selectLayout);
+
+    // Vertical separator
+    auto *sep1 = new QFrame(topBar);
+    sep1->setFrameShape(QFrame::VLine);
+    sep1->setFrameShadow(QFrame::Sunken);
+    topBarLayout->addWidget(sep1);
+
+    // Middle: Selection info
+    auto *infoLayout = new QVBoxLayout();
+    infoLayout->setSpacing(2);
+
+    driveNameLabel = new QLabel("", topBar);
+    driveNameLabel->setStyleSheet("font-weight: bold; font-size: 13px;");
+    infoLayout->addWidget(driveNameLabel);
+
+    totalSpaceLabel = new QLabel("Total Space:", topBar);
+    totalSpaceLabel->setStyleSheet("font-size: 12px;");
+    infoLayout->addWidget(totalSpaceLabel);
+
+    usedSpaceLabel = new QLabel("Space Used:", topBar);
+    usedSpaceLabel->setStyleSheet("font-size: 12px;");
+    infoLayout->addWidget(usedSpaceLabel);
+
+    freeSpaceLabel = new QLabel("Space Free:", topBar);
+    freeSpaceLabel->setStyleSheet("font-size: 12px;");
+    infoLayout->addWidget(freeSpaceLabel);
+
+    topBarLayout->addLayout(infoLayout);
+    topBarLayout->addStretch();
+
+    mainLayout->addWidget(topBar);
+
+    // ========================================
+    // TAB WIDGET: Tree View + File View
+    // ========================================
+    tabWidget = new QTabWidget(centralWidget);
+
+    // --- Tree View Tab ---
+    auto *treeTab = new QWidget();
+    auto *treeTabLayout = new QVBoxLayout(treeTab);
+    treeTabLayout->setContentsMargins(0, 0, 0, 0);
+
+    treeView = new QTreeView(treeTab);
+    treeModel = new TreeModel(this);
+    treeView->setModel(treeModel);
+    treeView->setAlternatingRowColors(true);
+    treeView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    treeView->setSortingEnabled(false); // Tree is pre-sorted by size
+    treeView->setAnimated(true);
+    treeView->setUniformRowHeights(true); // Performance optimization
+    treeView->setItemDelegateForColumn(TreeModel::ColPercent, new PercentBarDelegate(this));
+
+    // Set reasonable column widths
+    treeView->header()->setStretchLastSection(true);
+    treeView->header()->setSectionResizeMode(QHeaderView::Interactive);
+
+    connect(treeView->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, &MainWindow::onTreeSelectionChanged);
+
+    treeTabLayout->addWidget(treeView);
+    tabWidget->addTab(treeTab, QIcon::fromTheme("view-list-tree"), "Tree View");
+
+    // --- File View Tab ---
+    auto *fileTab = new QWidget();
+    auto *fileTabLayout = new QVBoxLayout(fileTab);
+    fileTabLayout->setContentsMargins(0, 4, 0, 0);
+
+    // Filter bar for File View
+    auto *filterBar = new QHBoxLayout();
+    filterBar->setContentsMargins(8, 0, 8, 4);
+
+    searchLine = new QLineEdit(fileTab);
+    searchLine->setPlaceholderText("Filter files...");
+    searchLine->setClearButtonEnabled(true);
+    searchLine->addAction(QIcon::fromTheme("edit-find"), QLineEdit::LeadingPosition);
+    connect(searchLine, &QLineEdit::textChanged, this, &MainWindow::onSearchTextChanged);
+    filterBar->addWidget(searchLine);
+
+    fileTabLayout->addLayout(filterBar);
+
+    fileTableView = new QTableView(fileTab);
+    fileModel = new FileModel(this);
+    fileTableView->setModel(fileModel);
+    fileTableView->setAlternatingRowColors(true);
+    fileTableView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    fileTableView->verticalHeader()->setVisible(false);
+    fileTableView->setWordWrap(false);
+    fileTableView->setSortingEnabled(true);
+    fileTableView->setItemDelegateForColumn(FileModel::ColPercent, new PercentBarDelegate(this));
+
+    // Column widths
+    fileTableView->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    fileTableView->horizontalHeader()->setStretchLastSection(true);
+    fileTableView->setColumnWidth(FileModel::ColName, 300);
+    fileTableView->setColumnWidth(FileModel::ColPath, 350);
+    fileTableView->setColumnWidth(FileModel::ColPercent, 120);
+    fileTableView->setColumnWidth(FileModel::ColSize, 100);
+    fileTableView->setColumnWidth(FileModel::ColAllocated, 100);
+
+    // Drag support
+    fileTableView->setDragEnabled(true);
+    fileTableView->setDragDropMode(QAbstractItemView::DragOnly);
+    fileTableView->setDefaultDropAction(Qt::CopyAction);
+
+    fileTabLayout->addWidget(fileTableView);
+    tabWidget->addTab(fileTab, QIcon::fromTheme("view-list-details"), "File View");
+
+    connect(tabWidget, &QTabWidget::currentChanged, this, &MainWindow::onTabChanged);
+
+    mainLayout->addWidget(tabWidget);
+
+    // ========================================
+    // STATUS BAR
+    // ========================================
+    statusLabel = new QLabel(this);
+    statusRightLabel = new QLabel(this);
+    statusBar()->addWidget(statusLabel, 1);
+    statusBar()->addPermanentWidget(statusRightLabel);
+
+    setCentralWidget(centralWidget);
+    resize(1200, 800);
+
+    // Connect scanner manager signals
+    connect(m_manager.get(), &ScannerManager::progressMessage, statusLabel, &QLabel::setText);
+    connect(m_manager.get(), &ScannerManager::progressValue, scanProgressBar, &QProgressBar::setValue);
+    connect(m_manager.get(), &ScannerManager::errorMessage, this, [](const QString &title, const QString &msg) {
+        QMessageBox::critical(nullptr, title, msg);
+    });
+
+    // Populate partition combo box on startup
+    QTimer::singleShot(0, this, &MainWindow::populatePartitions);
+}
+
+void MainWindow::populatePartitions() {
+    driveSelector->clear();
+    m_availablePartitions.clear();
+
+    auto devices = Solid::Device::listFromType(Solid::DeviceInterface::StorageVolume);
+    for (const auto &device : devices) {
+        auto *volume = device.as<Solid::StorageVolume>();
+        auto *block = device.as<Solid::Block>();
+
+        if (!volume || !block) {
+            continue;
+        }
+
+        if (volume->fsType().contains("ntfs", Qt::CaseInsensitive)
+            || volume->fsType().contains("ext4", Qt::CaseInsensitive)) {
+            auto *access = device.as<Solid::StorageAccess>();
+            QString mp = access ? access->filePath() : "";
+
+            PartitionInfo info = {
+                volume->fsType(),
+                device.product(),
+                block->device(),
+                mp.isEmpty() ? "Not Mounted" : mp
+            };
+            m_availablePartitions.push_back(info);
+        }
+    }
+
+    auto btrfsVols = GuiUtils::getAllBtrfsSubvolumes();
+    for (const auto& subvol : btrfsVols) {
+        PartitionInfo info = {
+            "btrfs",
+            subvol.name,
+            subvol.devicePath,
+            subvol.mountPoint,
+            subvol.id
+        };
+        m_availablePartitions.push_back(info);
+    }
+
+    for (int i = 0; i < static_cast<int>(m_availablePartitions.size()); ++i) {
+        const auto& p = m_availablePartitions[i];
+        QString text = QString("[%1] %2 (%3) - %4")
+            .arg(p.fsType.toUpper(), p.name, p.devicePath, p.mountPoint);
+        driveSelector->addItem(text, i);
+    }
+
+    if (!m_availablePartitions.empty()) {
+        scanBtn->setEnabled(true);
+    }
+}
+
+void MainWindow::onScanButtonClicked() {
+    if (m_manager->isRunning()) {
+        m_manager->requestCancel();
+        return;
+    }
+
+    int idx = driveSelector->currentIndex();
+    if (idx < 0 || idx >= static_cast<int>(m_availablePartitions.size())) {
+        return;
+    }
+
+    const auto& selected = m_availablePartitions[idx];
+    const QString fsTypeNormalized = GuiUtils::normalizeFsTypeForHelper(selected.fsType);
+    if (fsTypeNormalized.isEmpty()) {
+        QMessageBox::warning(
+            this,
+            tr("Unsupported filesystem"),
+            tr("This filesystem type is not supported for raw scanning.\n\nDetected: %1")
+                .arg(selected.fsType)
+        );
+        return;
+    }
+
+    scanBtn->setText("Cancel");
+    scanProgressBar->setValue(0);
+    scanProgressBar->setVisible(true);
+    driveSelector->setEnabled(false);
+
+    auto newDb = m_manager->scanDevice(selected.devicePath, fsTypeNormalized, selected.mountPoint);
+
+    scanBtn->setText("Scan");
+    driveSelector->setEnabled(true);
+
+    if (newDb) {
+        setDatabase(std::move(*newDb), selected.mountPoint, selected.devicePath, selected.fsType);
+    } else {
+        statusLabel->setText("Scan failed or cancelled.");
+    }
+}
+
+void MainWindow::setDatabase(ScannerEngine::SearchDatabase&& database, QString mountPath, QString devicePath, const QString& fsType) {
+    auto startTime = std::chrono::steady_clock::now();
+
+    db = std::move(database);
+
+    if (mountPath == "Not Mounted") {
+        mountPath.clear();
+    }
+
+    m_mountPath = std::move(mountPath);
+    m_devicePath = std::move(devicePath);
+
+    const QString fsTypeNormalized = GuiUtils::normalizeFsTypeForHelper(fsType);
+    m_fsType = fsTypeNormalized.isEmpty() ? fsType : fsTypeNormalized;
+
+    // Calculate directory sizes (from kerything's ScannerEngine)
+    db.calculateDirectorySizes();
+
+    // Get drive space info
+    if (!m_mountPath.isEmpty()) {
+        QStorageInfo storageInfo(m_mountPath);
+        if (storageInfo.isValid()) {
+            m_totalDriveSpace = static_cast<uint64_t>(storageInfo.bytesTotal());
+            m_freeDriveSpace = static_cast<uint64_t>(storageInfo.bytesAvailable());
+            m_usedDriveSpace = m_totalDriveSpace - m_freeDriveSpace;
+        }
+    } else {
+        // Estimate from scanned data
+        m_totalDriveSpace = 0;
+        for (const auto& rec : db.records) {
+            if (!rec.isDir) {
+                m_totalDriveSpace += rec.size;
+            }
+        }
+        m_usedDriveSpace = m_totalDriveSpace;
+        m_freeDriveSpace = 0;
+    }
+
+    // Build tree database
+    treeDb.totalDriveSize = m_totalDriveSpace;
+    treeDb.usedDriveSize = m_usedDriveSpace;
+    treeDb.buildFromDatabase(db);
+
+    // Update Tree View
+    treeModel->setData(&db, &treeDb, m_fsType);
+
+    // Set initial column widths for tree view after data is loaded
+    treeView->setColumnWidth(TreeModel::ColName, 300);
+    treeView->setColumnWidth(TreeModel::ColPercent, 120);
+    treeView->setColumnWidth(TreeModel::ColSize, 100);
+    treeView->setColumnWidth(TreeModel::ColAllocated, 100);
+    treeView->setColumnWidth(TreeModel::ColModified, 160);
+    treeView->setColumnWidth(TreeModel::ColFiles, 80);
+    treeView->setColumnWidth(TreeModel::ColSubdirs, 80);
+
+
+
+    // Build and update File View
+    buildFileList();
+
+    // Default sort by size descending in File View
+    fileTableView->horizontalHeader()->setSortIndicator(FileModel::ColSize, Qt::DescendingOrder);
+    fileModel->sort(FileModel::ColSize, Qt::DescendingOrder);
+
+    auto endTime = std::chrono::steady_clock::now();
+    m_scanTime = std::chrono::duration<double>(endTime - startTime).count();
+
+    // Update UI
+    updateDriveInfoPanel();
+    updateStatusBar();
+
+    QString title = QString("[%1] - KizTree").arg(m_devicePath);
+    setWindowTitle(title);
+
+    scanTimeLabel->setText(QString("Processing complete in %1 seconds")
+        .arg(m_scanTime, 0, 'f', 2));
+    scanProgressBar->setValue(100);
+}
+
+void MainWindow::buildFileList() {
+    // Collect all file record indices (non-directory)
+    std::vector<uint32_t> allFiles;
+    allFiles.reserve(db.records.size());
+
+    QString filterText = searchLine ? searchLine->text().toLower() : "";
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(db.records.size()); ++i) {
+        const auto& rec = db.records[i];
+        // Include files (and optionally directories)
+        if (!rec.isDir) {
+            if (!filterText.isEmpty()) {
+                QString name = QString::fromUtf8(&db.stringPool[rec.nameOffset], rec.nameLen).toLower();
+                if (!name.contains(filterText)) {
+                    continue;
+                }
+            }
+            allFiles.push_back(i);
+        }
+    }
+
+    fileModel->setResults(std::move(allFiles), &db, m_mountPath, m_fsType, m_totalDriveSpace);
+}
+
+void MainWindow::updateDriveInfoPanel() {
+    driveNameLabel->setText(QString("[%1] %2").arg(m_fsType.toUpper(), m_devicePath));
+
+    totalSpaceLabel->setText(QString("Total Space:    %1")
+        .arg(GuiUtils::formatSize(m_totalDriveSpace)));
+
+    if (m_totalDriveSpace > 0) {
+        double usedPct = (static_cast<double>(m_usedDriveSpace) / static_cast<double>(m_totalDriveSpace)) * 100.0;
+        double freePct = 100.0 - usedPct;
+
+        usedSpaceLabel->setText(QString("Space Used:    %1  (%2%)")
+            .arg(GuiUtils::formatSize(m_usedDriveSpace))
+            .arg(QString::number(usedPct, 'f', 1)));
+
+        freeSpaceLabel->setText(QString("Space Free:     %1  (%2%)")
+            .arg(GuiUtils::formatSize(m_freeDriveSpace))
+            .arg(QString::number(freePct, 'f', 1)));
+    } else {
+        usedSpaceLabel->setText(QString("Space Used:    %1")
+            .arg(GuiUtils::formatSize(m_usedDriveSpace)));
+        freeSpaceLabel->setText("Space Free:     N/A");
+    }
+}
+
+void MainWindow::updateStatusBar() {
+    uint64_t totalFiles = 0;
+    uint64_t totalSize = 0;
+    for (const auto& rec : db.records) {
+        if (!rec.isDir) {
+            totalFiles++;
+            totalSize += rec.size;
+        }
+    }
+
+    statusRightLabel->setText(QString("(%L1 files  Total Size: %2)")
+        .arg(totalFiles)
+        .arg(GuiUtils::formatSize(totalSize)));
+
+    statusLabel->setText(QString("%L1 objects indexed")
+        .arg(db.records.size()));
+}
+
+void MainWindow::onSearchTextChanged(const QString &text) {
+    Q_UNUSED(text);
+    if (db.records.empty()) return;
+    buildFileList();
+
+    // Re-sort
+    int sortCol = fileTableView->horizontalHeader()->sortIndicatorSection();
+    Qt::SortOrder sortOrder = fileTableView->horizontalHeader()->sortIndicatorOrder();
+    fileModel->sort(sortCol, sortOrder);
+}
+
+void MainWindow::onTabChanged(int index) {
+    Q_UNUSED(index);
+    updateStatusBar();
+}
+
+void MainWindow::onTreeSelectionChanged() {
+    auto selectedIndexes = treeView->selectionModel()->selectedRows();
+    if (selectedIndexes.isEmpty()) return;
+
+    uint32_t nodeIdx = treeModel->getNodeIndex(selectedIndexes.first());
+    if (nodeIdx == 0xFFFFFFFF) return;
+
+    if (nodeIdx & 0x80000000) {
+        // It's a file
+        uint32_t fileRecordIdx = nodeIdx & 0x7FFFFFFF;
+        if (fileRecordIdx >= db.records.size()) return;
+        const auto& rec = db.records[fileRecordIdx];
+        QString path = QString::fromStdString(db.getFullPath(fileRecordIdx));
+        statusLabel->setText(QString("Selected: %1  |  Size: %2")
+            .arg(path)
+            .arg(GuiUtils::formatSize(rec.size)));
+        return;
+    }
+
+    if (nodeIdx >= treeDb.nodes.size()) return;
+
+    const auto& node = treeDb.nodes[nodeIdx];
+    const auto& rec = db.records[node.recordIdx];
+
+    QString path = QString::fromStdString(db.getFullPath(node.recordIdx));
+
+    statusLabel->setText(QString("Selected: %1  |  Size: %2  |  Files: %L3  |  Subdirs: %L4")
+        .arg(path)
+        .arg(GuiUtils::formatSize(node.totalSize))
+        .arg(node.fileCount)
+        .arg(node.subdirCount));
+}
