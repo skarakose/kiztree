@@ -14,11 +14,13 @@
 #include <QProgressBar>
 #include <QString>
 #include <QFrame>
+#include <QSplitter>
 #include "ScannerEngine.h"
 #include "TreeEngine.h"
 
 class FileModel;
 class TreeModel;
+class ExtensionModel;
 
 struct PartitionInfo {
     QString fsType;
@@ -82,6 +84,13 @@ private:
     // UI - Tree View
     QTreeView *treeView;
     TreeModel *treeModel;
+
+    // UI - Extension View (right panel of Tree View tab)
+    QTableView      *extTableView;
+    ExtensionModel  *extModel;
+
+    // Splitter for Tree View tab layout
+    QSplitter *treeHSplitter;  // horizontal: treeView | extTableView
 
     // UI - File View
     QTableView *fileTableView;

@@ -227,3 +227,25 @@ uint32_t TreeModel::getNodeIndex(const QModelIndex &index) const {
     if (!index.isValid()) return 0xFFFFFFFF;
     return static_cast<uint32_t>(index.internalId());
 }
+
+QModelIndex TreeModel::indexForNodeIdx(uint32_t nodeIdx) const {
+    if (!m_tree || nodeIdx == 0xFFFFFFFF || nodeIdx >= m_tree->nodes.size())
+        return {};
+
+    // Find parent node
+    uint32_t parentNodeIdx = m_tree->nodes[nodeIdx].parentNodeIdx;
+    if (parentNodeIdx == 0xFFFFFFFF) {
+        parentNodeIdx = m_tree->rootNodeIdx;
+    }
+    if (parentNodeIdx == 0xFFFFFFFF || parentNodeIdx >= m_tree->nodes.size())
+        return {};
+
+    // Find row of nodeIdx in parent's children list
+    const auto& children = m_tree->nodes[parentNodeIdx].children;
+    for (int row = 0; row < static_cast<int>(children.size()); ++row) {
+        if (children[row] == nodeIdx) {
+            return createIndex(row, 0, static_cast<quintptr>(nodeIdx));
+        }
+    }
+    return {};
+}

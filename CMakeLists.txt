@@ -62,6 +62,8 @@ add_executable(kiztree
         TreeModel.cpp
         TreeModel.h
         TreeEngine.h
+        ExtensionModel.cpp
+        ExtensionModel.h
         PercentBarDelegate.cpp
         PercentBarDelegate.h
         FilterState.h

@@ -43,6 +43,12 @@ public:
      */
     uint32_t getNodeIndex(const QModelIndex &index) const;
 
+    /**
+     * @brief Returns the QModelIndex for a given TreeNode index.
+     * Used by TreemapWidget to navigate the tree to a clicked directory.
+     */
+    QModelIndex indexForNodeIdx(uint32_t nodeIdx) const;
+
 private:
     const ScannerEngine::SearchDatabase* m_db = nullptr;
     TreeEngine::TreeDatabase* m_tree = nullptr;
