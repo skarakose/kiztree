@@ -4,3 +4,5 @@ Name=KizTree
 Exec=kiztree
 Icon=drive-harddisk
 Categories=System;Utility;
+GenericName=NTFS, BTRFS and EXT4 Disk Scanner like WizTree
+Comment=Fast file scanning using trigrams
